@@ -17,7 +17,7 @@ import ropgadget.rgutils as rgutils
 from ropgadget.binary import Binary
 from ropgadget.gadgets import Gadgets
 from ropgadget.options import Options
-from ropgadget.ropchain.ropmaker import ROPMaker
+from ropgadget.ropchain.ropmaker import ROPMaker, SetRegChainError as ROPMakerException
 
 
 class Core(cmd.Cmd):
@@ -84,7 +84,13 @@ class Core(cmd.Cmd):
                 self.__gadgets += G.addSYSGadgets(section)
 
         # Delete duplicate gadgets
-        if not self.__options.all and not self.__options.noinstr:
+        # In --set-reg mode every usable address matters: two encodings of
+        # the same instructions at different addresses are not duplicates if
+        # an address-based filter rejects one of them.  The chain planner and
+        # Options therefore work on address granularity as well.
+        if getattr(self.__options, "set_reg", None):
+            self.__gadgets = rgutils.deleteDuplicateGadgetsKeepingAddresses(self.__gadgets)
+        elif not self.__options.all and not self.__options.noinstr:
             self.__gadgets = rgutils.deleteDuplicateGadgets(self.__gadgets)
 
         # Applicate some Options
@@ -257,8 +263,31 @@ class Core(cmd.Cmd):
             self.__getGadgets()
             self.__lookingForGadgets()
             if self.__options.ropchain:
-                ROPMaker(self.__binary, self.__gadgets, self.__offset)
+                self.__runRopchain()
             return True
+
+    def __runRopchain(self):
+        setRegTargets = getattr(self.__options, "set_reg", None)
+        maxChainWords = getattr(self.__options, "max_chain_words", None)
+        if maxChainWords is None:
+            maxChainWords = 64
+        try:
+            self.__ropchain = ROPMaker(
+                self.__binary,
+                self.__gadgets,
+                self.__offset,
+                setRegTargets=setRegTargets,
+                maxChainWords=maxChainWords,
+                badbytes=self.__options.badbytes,
+            ).plan()
+        except ROPMakerException as error:
+            print("\n[Error] %s" % error)
+            return False
+        return True
+
+    def ropchain(self):
+        """The last generated register chain plan (None if none was made)."""
+        return getattr(self, "_Core__ropchain", None)
 
     def gadgets(self):
         return self.__gadgets

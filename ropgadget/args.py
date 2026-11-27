@@ -89,6 +89,12 @@ architectures supported:
         parser.add_argument("--re",                 type=str, metavar="<re>",         help="Regular expression")
         parser.add_argument("--offset",             type=str, metavar="<hexaddr>",    help="Specify an offset for gadget addresses")
         parser.add_argument("--ropchain",           action="store_true",              help="Enable the ROP chain generation")
+        parser.add_argument("--set-reg",             action="append", metavar="<reg>=<u64>", default=None,
+                            help="Target register for --ropchain (repeatable), e.g. --set-reg rax=0x1337. "
+                                 "Value is an unsigned 64-bit integer. Supported: rax, rbx, rcx, rdx, rsi, rdi")
+        parser.add_argument("--max-chain-words",    type=int, metavar="<N>", default=None,
+                            help="Maximum number of 8-byte stack words (gadget addresses plus data) "
+                                 "for the --set-reg chain (default 64)")
         parser.add_argument("--thumb",              action="store_true",              help="Use the thumb mode for the search engine (ARM only)")
         parser.add_argument("--console",            action="store_true",              help="Use an interactive console for search engine")
         parser.add_argument("--norop",              action="store_true",              help="Disable ROP search engine")
@@ -104,6 +110,17 @@ architectures supported:
         parser.add_argument("--mipsrop",            type=str, metavar="<rtype>",      help="MIPS useful gadgets finder stackfinder|system|tails|lia0|registers")
 
         self.__args = parser.parse_args(arguments)
+
+        if self.__args.max_chain_words is not None and self.__args.max_chain_words < 0:
+            raise ValueError("[Error] --max-chain-words must be a non-negative integer")
+
+        if self.__args.set_reg:
+            self.__args.max_chain_words = (
+                64 if self.__args.max_chain_words is None else self.__args.max_chain_words
+            )
+            self.__args.set_reg = self.__parseSetReg(self.__args.set_reg)
+            if not self.__args.ropchain:
+                raise ValueError("[Error] --set-reg requires --ropchain")
 
         if self.__args.noinstr and self.__args.only:
             raise ValueError("[Error] --noinstr and --only=<key> can't be used together")
@@ -150,6 +167,39 @@ architectures supported:
                 raise ValueError("[Error] A range must be set in hexadecimal. Ex: 0x08041000-0x08042000")
             if rangeS > rangeE:
                 raise ValueError("[Error] The start value must be greater than end value")
+
+    @staticmethod
+    def __parseSetReg(entries):
+        """Parse repeated --set-reg reg=<unsigned 64-bit integer> entries.
+
+        Accepted registers are the six targetable GPRs.  Values may be
+        decimal or 0x-prefixed hexadecimal and must fit in 64 unsigned bits.
+        Duplicate registers with conflicting values are rejected.
+        """
+        supported = ("rax", "rbx", "rcx", "rdx", "rsi", "rdi")
+        targets = {}
+        for entry in entries:
+            register, separator, valueText = entry.partition("=")
+            register = register.strip().lower()
+            if not separator or not valueText:
+                raise ValueError("[Error] --set-reg expects <reg>=<integer>, got %r" % entry)
+            if register not in supported:
+                raise ValueError(
+                    "[Error] --set-reg: unsupported register %r (supported: %s)"
+                    % (register, ", ".join(supported))
+                )
+            try:
+                value = int(valueText, 0)
+            except ValueError:
+                raise ValueError("[Error] --set-reg: %r is not an integer" % valueText)
+            if not 0 <= value <= 0xffffffffffffffff:
+                raise ValueError(
+                    "[Error] --set-reg: value for %s is not an unsigned 64-bit integer" % register
+                )
+            if register in targets and targets[register] != value:
+                raise ValueError("[Error] --set-reg: conflicting values for %s" % register)
+            targets[register] = value
+        return targets
 
     def __printVersion(self):
         print("Version:        %s" % (PYROPGADGET_VERSION))

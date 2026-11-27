@@ -6,12 +6,13 @@
 ##  http://shell-storm.org/project/ROPgadget/
 ##
 
-import codecs
-from functools import reduce
 import re
+from functools import reduce
 from struct import pack
 
 from capstone import *
+
+import ropgadget.rgutils as rgutils
 
 
 class Options(object):
@@ -19,6 +20,15 @@ class Options(object):
         self.__options = options
         self.__gadgets = gadgets
         self.__binary  = binary
+
+        # Chain planning needs every usable address, not just the first
+        # address of each instruction sequence, because --badbytes and
+        # --offset act on the address bytes (see setreg planner).
+        self.__keepAllAddresses = bool(getattr(options, "set_reg", None))
+        try:
+            self.__offset = int(options.offset, 16) if options.offset else 0
+        except ValueError:
+            self.__offset = 0
 
         if options.only:
             self.__onlyOption()
@@ -30,6 +40,8 @@ class Options(object):
             self.__deleteBadBytes()
         if options.callPreceded:
             self.__removeNonCallPreceded()
+        if self.__keepAllAddresses:
+            self.__gadgets = rgutils.deleteDuplicateGadgetsKeepingAddresses(self.__gadgets)
 
     def __onlyOption(self):
         new = []
@@ -123,25 +135,18 @@ class Options(object):
         if not self.__options.badbytes:
             return
         new = []
-        # Filter out empty badbytes (i.e if badbytes was set to 00|ff| there's an empty badbyte after the last '|')
-        # and convert each one to the corresponding byte
-        bbytes = []
-        for bb in self.__options.badbytes.split("|"):
-            if '-' in bb:
-                rng = bb.split('-')
-                low = ord(codecs.decode(rng[0], "hex"))
-                high = ord(codecs.decode(rng[1], "hex"))
-                bbytes += bytes(bytearray(i for i in range(low, high + 1)))
-            else:
-                bbytes.append(codecs.decode(bb.encode("ascii"), "hex"))
+        # Parse the one shared --badbytes expression (same syntax for the
+        # gadget list and the chain planner).
+        bbytes = rgutils.parseBadBytes(self.__options.badbytes)
 
         archMode = self.__binary.getArchMode()
         for gadget in self.__gadgets:
-            gadAddr = pack("<L", gadget["vaddr"]) if archMode == CS_MODE_32 else pack("<Q", gadget["vaddr"])
-            for x in bbytes:
-                if x in gadAddr:
-                    break
-            else:
+            # The bytes that eventually appear on the stack are the address
+            # *after* --offset has been applied, so filter that address, not
+            # the pre-offset one.  (The planner reads the same vaddr.)
+            vaddr = gadget["vaddr"]
+            gadAddr = pack("<L", vaddr) if archMode == CS_MODE_32 else pack("<Q", vaddr)
+            if not any(byte in gadAddr for byte in bbytes):
                 new += [gadget]
         self.__gadgets = new
 

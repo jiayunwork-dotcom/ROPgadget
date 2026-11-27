@@ -8,18 +8,26 @@
 ##  http://twitter.com/JonathanSalwan
 ##
 
+import json
 import re
+
+from ropgadget.ropchain.arch.setreg import PlannerError, RegisterChainPlanner
 
 
 class ROPMakerX64(object):
-    def __init__(self, binary, gadgets, liboffset=0x0):
+    def __init__(self, binary, gadgets, liboffset=0x0, setRegTargets=None,
+                 maxChainWords=64, badbytes=None):
         self.__binary  = binary
         self.__gadgets = gadgets
 
         # If it's a library, we have the option to add an offset to the addresses
         self.__liboffset = liboffset
+        self.__badbytes = badbytes
 
-        self.__generate()
+        if setRegTargets:
+            self.__generateSetRegChain(setRegTargets, maxChainWords)
+        else:
+            self.__generate()
 
     def __lookingForWrite4Where(self, gadgetsAlreadyTested):
         for gadget in self.__gadgets:
@@ -130,6 +138,62 @@ class ROPMakerX64(object):
             self.__padding(incRax, {"rdi": dataAddr, "rsi": dataAddr + 8})  # Don't overwrite rdi and rsi
 
         print("p += pack('<Q', 0x%016x) # %s" % (syscall["vaddr"], syscall["gadget"]))
+
+    def __generateSetRegChain(self, targets, maxChainWords):
+        """Plan a chain that sets every target register and emit it.
+
+        The plan itself (representation, search and proof) lives in
+        ``setreg.py``; here we only print the human-readable chain and the
+        machine-readable JSON (whose ``payload_hex`` is the deliverable).
+        """
+        print("\nRegister chain generation\n===========================================================")
+        targetsText = ", ".join(
+            "%s=0x%016x" % (register, value) for register, value in sorted(targets.items())
+        )
+        print("\n- Targets: %s" % targetsText)
+        print("- Max chain words: %d" % maxChainWords)
+        if self.__liboffset:
+            print("- Address offset: 0x%x" % self.__liboffset)
+
+        try:
+            plan = RegisterChainPlanner(
+                self.__gadgets,
+                self.__badbytes,
+                maxChainWords,
+            ).solve(targets)
+        except PlannerError as error:
+            print("\n[-] No chain: %s" % error)
+            self.__setRegPlan = None
+            return
+
+        print("\n- Chain (%d stack words, %d gadgets)\n"
+              % (plan["stack_words"], len(plan["steps"])))
+        byteOffset = 0
+        for stepIndex, step in enumerate(plan["steps"]):
+            print("\t[%d] 0x%016x : %s" % (stepIndex, int(step["address"], 16), step["gadget"]))
+            for word in step["stack_words"][1:]:
+                print("\t    data %s" % word)
+            print("\t    payload[0x%04x:0x%04x] %s" % (
+                byteOffset,
+                byteOffset + 8 * len(step["stack_words"]),
+                " ".join(word[2:] for word in step["stack_words"]),
+            ))
+            byteOffset += 8 * len(step["stack_words"])
+
+        print("\n- Final registers: %s"
+              % ", ".join("%s=%s" % (register, value)
+                          for register, value in sorted(plan["final_registers"].items())))
+        self.__setRegPlan = plan
+        self.__printSetRegJson(plan)
+
+    def __printSetRegJson(self, plan):
+        print("\n# JSON plan (payload_hex is the deliverable)")
+        document = dict(plan)
+        document["offset"] = "0x%x" % self.__liboffset
+        print(json.dumps(document, indent=2, sort_keys=True))
+
+    def getSetRegPlan(self):
+        return getattr(self, "_ROPMakerX64__setRegPlan", None)
 
     def __generate(self):
 

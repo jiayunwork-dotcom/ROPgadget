@@ -124,6 +124,11 @@ class Gadgets(object):
                         g["prev"] = opcodes[pstart:pend]
                     if self.__options.dump:
                         g["bytes"] = code
+                    # The register-chain planner disassembles the gadget
+                    # itself to prove the instruction semantics it relies
+                    # on; it needs the exact bytes even when --dump is off.
+                    elif getattr(self.__options, "set_reg", None):
+                        g["bytes"] = code
                     ret.append(g)
         return ret
 
