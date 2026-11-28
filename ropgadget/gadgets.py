@@ -52,7 +52,19 @@ class Gadgets(object):
 
         return False
 
-    def __gadgetsFinding(self, section, gadgets, arch, mode):
+    def __gadgetsFinding(self, section, gadgets, arch, mode, window=None, disasmCounter=None):
+        """Scan a section for the given terminal specifications.
+
+        The classic path scans the whole section.  A patch session passes
+        ``window`` as a half-open section-relative range ``(lo, hi)``: only
+        terminal matches inside that window are decoded, which is what makes
+        incremental updates cheap while still covering every candidate whose
+        bytes overlap a patched byte (the caller extends the window for the
+        maximum terminal length and the search depth).
+
+        ``disasmCounter`` is an optional object with an ``add(n)`` method that
+        receives the byte length of every buffer handed to the disassembler.
+        """
 
         PREV_BYTES = 9  # Number of bytes prior to the gadget to store.
 
@@ -62,10 +74,23 @@ class Gadgets(object):
         md = Cs(arch, mode)
         op_len = len(opcodes)
 
+        if window is None:
+            win_lo, win_hi = 0, op_len
+        else:
+            win_lo, win_hi = window
+            win_lo = max(0, win_lo)
+            win_hi = min(op_len, win_hi)
+        win_opcodes = opcodes[win_lo:win_hi]
+
+        def disassemble(code, addr):
+            if disasmCounter is not None:
+                disasmCounter.add(len(code))
+            return list(md.disasm_lite(code, addr))
+
         for gad_op, gad_size, gad_align in gadgets:
             if self.__options.align:
                 gad_align = self.__options.align
-            allRefRet = [m.start() for m in re.finditer(gad_op, opcodes)]
+            allRefRet = [m.start() + win_lo for m in re.finditer(gad_op, win_opcodes)]
             for ref in allRefRet:
                 end = ref + gad_size
                 if ref < 0 or end > op_len:
@@ -90,7 +115,7 @@ class Gadgets(object):
 
                     code = opcodes[start:end]
                     try:
-                        decodes = list(md.disasm_lite(code, sec_vaddr + start))
+                        decodes = disassemble(code, sec_vaddr + start)
                     except Exception:
                         continue
                     if not decodes:
@@ -132,14 +157,19 @@ class Gadgets(object):
                     ret.append(g)
         return ret
 
-    def addROPGadgets(self, section):
+    def ropTerminalSpecs(self):
+        """Return the ROP terminal specifications for the loaded architecture.
 
+        Each specification is (terminal byte regex, terminal byte size,
+        alignment).  Returns an empty list for architectures whose ROP search
+        relies on JOP terminals instead.
+        """
         arch = self.__binary.getArch()
         arch_mode = self.__binary.getArchMode()
         arch_endian = self.__binary.getEndian()
 
         if arch == CS_ARCH_X86:
-            gadgets = [
+            return [
                             [br"\xc3", 1, 1],                # ret
                             [br"\xc2[\x00-\xff]{2}", 3, 1],  # ret <imm>
                             [br"\xcb", 1, 1],                # retf
@@ -148,6 +178,36 @@ class Gadgets(object):
                             [br"\xf2\xc3", 2, 1],                # ret
                             [br"\xf2\xc2[\x00-\xff]{2}", 4, 1],  # ret <imm>
                        ]
+        return []
+
+    def maxROPTerminalSize(self):
+        """Largest on-disk size of a ROP terminal on this architecture."""
+        specs = self.ropTerminalSpecs()
+        return max((spec[1] for spec in specs), default=0)
+
+    def scanROPGadgets(self, section, window=None, disasmCounter=None):
+        """ROP-only scan, whole section or a (lo, hi) section-relative window."""
+        arch = self.__binary.getArch()
+        arch_mode = self.__binary.getArchMode()
+        arch_endian = self.__binary.getEndian()
+        gadgets = self.ropTerminalSpecs()
+        if not gadgets:
+            return []
+        return self.__gadgetsFinding(
+            section, gadgets, arch, arch_mode + arch_endian,
+            window=window, disasmCounter=disasmCounter,
+        )
+
+    def addROPGadgets(self, section):
+
+        arch = self.__binary.getArch()
+        arch_mode = self.__binary.getArchMode()
+        arch_endian = self.__binary.getEndian()
+
+        if arch == CS_ARCH_X86:
+            # Full scan delegates to the same window-capable decoder used by
+            # patch sessions, so both paths produce byte-identical results.
+            return self.scanROPGadgets(section)
 
         elif arch == CS_ARCH_MIPS:
             gadgets = []  # MIPS doesn't have RET instructions. Only JOP gadgets

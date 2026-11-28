@@ -27,6 +27,7 @@ class Core(cmd.Cmd):
         self.__binary  = None
         self.__gadgets = []
         self.__offset  = 0
+        self.__patchSession = None
         self.prompt    = '(ROPgadget)> '
 
     def __checksBeforeManipulations(self):
@@ -340,6 +341,121 @@ class Core(cmd.Cmd):
 
     def help_load(self):
         print("Syntax: load -- Load all gadgets")
+        return False
+
+    # Patch session console commands ===============================
+    def __openPatchSession(self, silent=False):
+        if not self.__checksBeforeManipulations():
+            if not silent:
+                print("[-] You have to load a binary")
+            return None
+        from ropgadget.patchsession import PatchSession, PatchError
+        try:
+            return PatchSession(
+                self.__options.binary,
+                depth=self.__options.depth,
+                offset=self.__options.offset,
+                badbytes=self.__options.badbytes,
+                only=self.__options.only,
+                expr_range=self.__options.range,
+                re_expr=self.__options.re,
+                mnemonic_filter=self.__options.filter,
+                align=self.__options.align,
+                callPreceded=self.__options.callPreceded,
+                multibr=self.__options.multibr,
+            )
+        except PatchError as error:
+            if not silent:
+                print("[-] %s" % error)
+            return None
+
+    def do_patch_session(self, s, silent=False):
+        """Open (or report) an incremental ROP patch session."""
+        session = self.__openPatchSession(silent)
+        if session is None:
+            return False
+        self.__patchSession = session
+        if not silent:
+            print("[+] Patch session opened (ROP only, incremental). Use:")
+            print("    patch <file_offset> <hex bytes> [more <offset> <hex> ...]")
+            print("    patch_diff            -- last batch added/removed gadgets")
+            print("    patch_close           -- close the session")
+        return False
+
+    def help_patch_session(self):
+        print("Syntax: patch_session -- Open an incremental ROP patch session")
+        return False
+
+    def do_patch(self, s, silent=False):
+        """Apply one atomic equal-length byte replacement batch."""
+        if getattr(self, "_Core__patchSession", None) is None:
+            if not silent:
+                print("[-] No patch session. Run: patch_session")
+            return False
+        tokens = s.split()
+        if not tokens or len(tokens) % 2:
+            if not silent:
+                return self.help_patch()
+            return False
+        batch = [(tokens[i], tokens[i + 1]) for i in range(0, len(tokens), 2)]
+        from ropgadget.patchsession import PatchError
+        try:
+            diff = self.__patchSession.applyPatch(batch)
+        except PatchError as error:
+            if not silent:
+                print("[-] Batch rejected: %s" % error)
+            return False
+        if not silent:
+            arch = self.__binary.getArchMode()
+            width = 8 if arch == CS_MODE_32 else 16
+            print("[+] Batch %d applied: %d added, %d removed (%d bytes disassembled)"
+                  % (diff["batch"], len(diff["added"]), len(diff["removed"]),
+                     diff["disasm_bytes"]))
+            for title, records in (("Added", diff["added"]), ("Removed", diff["removed"])):
+                for gadget in records:
+                    text = gadget.get("gadget", "")
+                    raw = binascii.hexlify(gadget["bytes"]).decode("utf8")
+                    print("  %s 0x%0*x : %s // %s"
+                          % (title, width, gadget["vaddr"], text, raw))
+        return False
+
+    def help_patch(self):
+        print("Syntax: patch <file_offset> <hex_bytes> [<offset> <hex_bytes> ...]")
+        print("        Apply one atomic equal-length patch batch and print the diff")
+        return False
+
+    def do_patch_diff(self, s, silent=False):
+        session = getattr(self, "_Core__patchSession", None)
+        if session is None:
+            if not silent:
+                print("[-] No patch session.")
+            return False
+        diff = session.lastDiff()
+        if diff is None:
+            if not silent:
+                print("[-] No patch applied yet.")
+            return False
+        if not silent:
+            print("Batch %d: %d added, %d removed"
+                  % (diff["batch"], len(diff["added"]), len(diff["removed"])))
+        return False
+
+    def help_patch_diff(self):
+        print("Syntax: patch_diff -- Show the last batch's added/removed gadgets")
+        return False
+
+    def do_patch_close(self, s, silent=False):
+        if getattr(self, "_Core__patchSession", None) is None:
+            if not silent:
+                print("[-] No patch session.")
+            return False
+        self.__patchSession = None
+        if not silent:
+            print("[+] Patch session closed.")
+        return False
+
+    def help_patch_close(self):
+        print("Syntax: patch_close -- Close the incremental patch session")
         return False
 
     def do_display(self, s, silent=False):

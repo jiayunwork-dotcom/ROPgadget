@@ -222,10 +222,18 @@ class Elf64_Shdr_MSB(BigEndianStructure):
                 ]
 
 
+class ELFError(Exception):
+    """Raised when a patch cannot be applied to an ELF image."""
+
+
 class ELF(object):
     """This class parses the ELF."""
 
     def __init__(self, binary):
+        # The bytearray is the single shared "patch fact": every section view
+        # handed out by getExecSections()/getDataSections() slices this same
+        # object, so an in-place patch is visible to the loader, the gadget
+        # finder and the result maintenance code without re-parsing the file.
         self.__binary    = bytearray(binary)
         self.__ElfHeader = None
         self.__shdr_l    = []
@@ -319,6 +327,71 @@ class ELF(object):
                             "opcodes" : bytes(self.__binary[segment.p_offset:segment.p_offset + segment.p_memsz]),
                         }]
         return ret
+
+    def getExecSegments(self):
+        """Return the executable PT_LOAD segments with file-backed bounds.
+
+        Unlike getExecSections(), the size is clamped to p_filesz: bytes that
+        only exist in memory (BSS) are not stored in the file and therefore
+        cannot be patched.  The returned dictionaries share this loader's
+        backing bytearray through the "data" key, while "opcodes" stays an
+        immutable bytes snapshot for the classic scan path.
+        """
+        ret = []
+        for segment in self.__phdr_l:
+            if segment.p_flags & 0x1:
+                start = segment.p_offset
+                end = segment.p_offset + segment.p_filesz
+                ret += [{
+                            "offset"  : start,
+                            "size"    : segment.p_filesz,
+                            "vaddr"   : segment.p_vaddr,
+                            "opcodes" : bytes(self.__binary[start:end]),
+                            "data"    : self.__binary,
+                            "start"   : start,
+                            "end"     : end,
+                        }]
+        return ret
+
+    def locateExecSegment(self, fileOffset, size):
+        """Return the file-backed executable segment containing a patch.
+
+        The whole [fileOffset, fileOffset + size) range must lie inside one
+        executable PT_LOAD's file bytes.  Returns None otherwise.
+        """
+        for segment in self.__phdr_l:
+            if not (segment.p_flags & 0x1):
+                continue
+            start = segment.p_offset
+            end = segment.p_offset + segment.p_filesz
+            if start <= fileOffset and fileOffset + size <= end:
+                return segment
+        return None
+
+    def fileOffsetToVaddr(self, fileOffset):
+        """Translate a file offset to the virtual address of the same byte."""
+        for segment in self.__phdr_l:
+            start = segment.p_offset
+            end = segment.p_offset + segment.p_filesz
+            if start <= fileOffset < end:
+                return segment.p_vaddr + (fileOffset - start)
+        raise ELFError("file offset 0x%x is not mapped by a PT_LOAD segment" % fileOffset)
+
+    def applyPatches(self, patches):
+        """Apply an already validated batch of equal-length byte replacements.
+
+        patches is an iterable of (fileOffset, data: bytes) tuples whose
+        ranges are known to be disjoint, in-bounds and executable.  The write
+        mutates the shared backing bytearray in place.
+        """
+        for fileOffset, data in patches:
+            self.__binary[fileOffset:fileOffset + len(data)] = data
+
+    def getByte(self, fileOffset):
+        return self.__binary[fileOffset]
+
+    def getBackingImage(self):
+        return self.__binary
 
     def getDataSections(self):
         ret = []
